@@ -30,17 +30,22 @@ const MAX_INDENT = 6;
 const GAP = '\uFDD3';
 const MACRO = /\{\{[^{}]*\}\}/g;
 const LEGACY_MACRO = /<(?:USER|BOT|CHAR|GROUP|CHARIFNOTGROUP)>/gi;
-const TRIM_MACRO = /\n*\{\{trim\}\}\n*/gi;
 // Shortest literal piece trusted to locate a text in the prompt.
 const MIN_ANCHOR = 12;
-// Shortest piece trusted to be the text without any other piece found next to it.
+// Shortest piece trusted to be the text without any other piece found next to
+// it, and to follow the previous piece however far on.
 const SURE_ANCHOR = 32;
 // Shorter pieces are too common to search for; they are left to the gaps.
 const MIN_PIECE = 4;
 // Longest macro value expected between two pieces.
 const GAP_REACH = 120;
+// Longest macro value bridged before a long piece ({{getvar}} with a long text,
+// {{lastlines}}, blocks of other extensions).
+const LONG_REACH = 10000;
 // A match stops extending after this much unmatched text.
 const MAX_REACH = 2000;
+// Long pieces missing in a row after which the rest of a text is given up.
+const MAX_MISSES = 3;
 
 /**
  * @typedef {object} TagNode
@@ -126,19 +131,25 @@ function exampleLines(text) {
 }
 
 /**
+ * Macros can take the whitespace around them: {{trim}} removes the newlines
+ * next to it and scoped macros ({{if}}...{{/if}}) trim their content. So pieces
+ * are trimmed where they meet a macro; findSegments adds the spaces back.
  * @param {string} text Raw card text
  * @returns {string[]} Its literal pieces, split where macros are
  */
 function toPieces(text) {
-    // {{trim}} also removes the newlines around it.
-    let literal = text.replace(TRIM_MACRO, GAP).replace(LEGACY_MACRO, GAP);
+    let literal = text.replace(LEGACY_MACRO, GAP);
     let previous;
     // Innermost first, so nested macros collapse into one gap.
     do {
         previous = literal;
         literal = literal.replace(MACRO, GAP);
     } while (literal !== previous);
-    return literal.split(GAP);
+    const pieces = literal.split(GAP);
+    return pieces.map((piece, i) => {
+        const start = i > 0 ? piece.trimStart() : piece;
+        return i < pieces.length - 1 ? start.trimEnd() : start;
+    });
 }
 
 /**
@@ -160,8 +171,7 @@ export function collectCardSegments(settings) {
     };
     const segments = [];
     const add = (text) => {
-        const pieces = toPieces(text);
-        if (pieces.some(piece => piece.includes(' '))) segments.push(pieces);
+        if (text.includes(' ')) segments.push(toPieces(text));
     };
 
     if (settings.persona) add(clean(power.persona_description));
@@ -189,76 +199,115 @@ export function collectCardSegments(settings) {
  */
 export function findSegments(text, segments) {
     const ranges = [];
-    // Empty pieces stay: they mark a text that starts or ends with a macro.
-    const queue = [...segments];
-    while (queue.length) {
-        const pieces = queue.pop();
-        let anchor = pieces.findIndex(piece => piece.length >= MIN_ANCHOR);
-        const strict = anchor === -1;
-        // Too little literal text around macros to tell it from the rest of the prompt.
-        if (strict && pieces.length > 1 && pieces.join('').length < MIN_ANCHOR) continue;
-        if (strict) anchor = pieces.reduce((best, piece, i) => (piece.length > pieces[best].length ? i : best), 0);
-        const searched = (piece) => strict || piece.length >= MIN_PIECE;
-        const lone = pieces.filter(Boolean).length === 1;
-        const breaks = new Set();
+    for (const source of segments) {
+        // Each rest of the text, by its first piece in source, is looked up once.
+        const queued = new Set();
+        const queue = [{ from: 0, misses: 0 }];
+        while (queue.length) {
+            const { from, misses } = queue.pop();
+            // A rest keeps a leading gap for what was skipped before it.
+            const pieces = from ? ['', ...source.slice(from)] : source;
+            const lookUpRest = (index, restMisses) => {
+                const next = from ? from + index - 1 : index;
+                if (queued.has(next)) return;
+                queued.add(next);
+                queue.push({ from: next, misses: restMisses });
+            };
 
-        for (let at = text.indexOf(pieces[anchor]); at !== -1; at = text.indexOf(pieces[anchor], at + pieces[anchor].length)) {
-            let end = at + pieces[anchor].length;
-            let confirmed = 0;
-            let last = anchor;
-            let reach = 0;
-            let broke = -1;
-            let missed = false;
-            for (let i = anchor + 1; i < pieces.length; i++) {
-                const piece = pieces[i];
-                reach += GAP_REACH;
-                const found = searched(piece) ? text.slice(end, end + reach + piece.length).indexOf(piece) : -1;
-                if (found !== -1) {
-                    end += found + piece.length;
-                    if (piece) confirmed++;
-                    last = i;
-                    reach = 0;
-                } else if (strict) {
-                    missed = true;
-                    break;
-                } else if (piece.length >= MIN_ANCHOR || reach > MAX_REACH) {
-                    broke = i;
-                    break;
-                } else {
-                    reach += piece.length;
+            let anchor = pieces.findIndex(piece => piece.length >= MIN_ANCHOR);
+            const strict = anchor === -1;
+            // Too little literal text around macros to tell it from the rest of the prompt.
+            if (strict && pieces.length > 1 && pieces.join('').length < MIN_ANCHOR) continue;
+            if (strict) anchor = pieces.reduce((best, piece, i) => (piece.length > pieces[best].length ? i : best), 0);
+            const searched = (piece) => strict || piece.length >= MIN_PIECE;
+            const lone = pieces.filter(Boolean).length === 1;
+
+            let at = text.indexOf(pieces[anchor]);
+            // Changed by a macro ({{lowercase}}) or an extension, or not in this message at all.
+            if (at === -1 && !strict && anchor + 1 < pieces.length && misses + 1 < MAX_MISSES) {
+                lookUpRest(anchor + 1, misses + 1);
+            }
+            for (; at !== -1; at = text.indexOf(pieces[anchor], at + pieces[anchor].length)) {
+                let start = at;
+                let end = at + pieces[anchor].length;
+                // First and last non-empty pieces of the match.
+                let head = anchor;
+                let tail = anchor;
+                let confirmed = 0;
+                let reach = 0;
+                let broke = -1;
+                let missed = false;
+                // Set while the match goes on unconfirmed: past a long piece that is
+                // missing (a dropped {{if}} branch, text changed by {{lowercase}}) or one
+                // found only far on (after a long macro value). The next long piece
+                // found near confirms the match; otherwise it is cut back to here.
+                let pending = null;
+                for (let i = anchor + 1; i < pieces.length; i++) {
+                    const piece = pieces[i];
+                    const long = piece.length >= MIN_ANCHOR;
+                    reach += GAP_REACH;
+                    const window = long ? Math.max(reach, LONG_REACH) : reach;
+                    const found = searched(piece) ? text.slice(end, end + window + piece.length).indexOf(piece) : -1;
+                    if (found !== -1) {
+                        if (found > reach && piece.length < SURE_ANCHOR) pending ??= { i, end, tail, confirmed };
+                        else if (long) pending = null;
+                        end += found + piece.length;
+                        if (piece) {
+                            confirmed++;
+                            tail = i;
+                        }
+                        reach = 0;
+                    } else if (strict) {
+                        missed = true;
+                        break;
+                    } else if (long && !pending) {
+                        pending = { i, end, tail, confirmed };
+                        reach += piece.length;
+                    } else if (long || reach > MAX_REACH) {
+                        broke = i;
+                        break;
+                    } else {
+                        reach += piece.length;
+                    }
                 }
-            }
-            if (missed) continue;
+                if (missed) continue;
+                if (pending) ({ i: broke, end, tail, confirmed } = pending);
 
-            // Short pieces after the last one found have nothing later to confirm
-            // them, nor have the pieces before the anchor (all short): each is
-            // taken at its nearest appearance next to the match.
-            for (let i = last + 1; i < (broke === -1 ? pieces.length : broke); i++) {
-                const found = text.slice(end, end + GAP_REACH + pieces[i].length).indexOf(pieces[i]);
-                if (found === -1) break;
-                end += found + pieces[i].length;
-                if (pieces[i]) confirmed++;
-            }
-            let start = at;
-            for (let i = anchor - 1; i >= 0; i--) {
-                const from = Math.max(0, start - GAP_REACH - pieces[i].length);
-                const found = text.slice(from, start).lastIndexOf(pieces[i]);
-                if (found !== -1) {
-                    start = from + found;
-                    if (pieces[i]) confirmed++;
-                } else {
-                    missed = strict;
-                    break;
+                // Short pieces after the last one found have nothing later to confirm
+                // them, nor have the pieces before the anchor (all short): each is
+                // taken at its nearest appearance next to the match.
+                for (let i = tail + 1; i < (broke === -1 ? pieces.length : broke); i++) {
+                    const found = text.slice(end, end + GAP_REACH + pieces[i].length).indexOf(pieces[i]);
+                    if (found === -1) break;
+                    end += found + pieces[i].length;
+                    if (pieces[i]) {
+                        confirmed++;
+                        tail = i;
+                    }
                 }
-            }
+                for (let i = anchor - 1; i >= 0; i--) {
+                    const windowStart = Math.max(0, start - GAP_REACH - pieces[i].length);
+                    const found = text.slice(windowStart, start).lastIndexOf(pieces[i]);
+                    if (found !== -1) {
+                        start = windowStart + found;
+                        if (pieces[i]) {
+                            confirmed++;
+                            head = i;
+                        }
+                    } else {
+                        missed = strict;
+                        break;
+                    }
+                }
+                if (missed) continue;
 
-            if (missed) continue;
-            // An anchor alone may be a common phrase rather than this text.
-            if (confirmed || lone || pieces[anchor].length >= SURE_ANCHOR) ranges.push([start, end]);
-            if (broke !== -1 && broke + 1 < pieces.length && !breaks.has(broke)) {
-                breaks.add(broke);
-                // The leading gap stands for the missing piece.
-                queue.push(['', ...pieces.slice(broke + 1)]);
+                // Spaces between a trimmed piece and the macro next to it.
+                if (head > 0) while (start > 0 && text[start - 1] === ' ') start--;
+                if (tail < pieces.length - 1) while (text[end] === ' ') end++;
+                // An anchor alone may be a common phrase rather than this text.
+                if (confirmed || lone || pieces[anchor].length >= SURE_ANCHOR) ranges.push([start, end]);
+                // The missing piece may still be further on, after a macro value longer than the reach.
+                if (broke !== -1) lookUpRest(broke, 0);
             }
         }
     }
