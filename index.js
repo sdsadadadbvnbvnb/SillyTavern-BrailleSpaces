@@ -26,6 +26,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     depth: 2,
     wholeChat: false,
     worldInfo: false,
+    characterOnly: false,
 });
 
 const { eventSource, eventTypes, extensionSettings, saveSettingsDebounced } = SillyTavern.getContext();
@@ -46,9 +47,11 @@ function wrap(text) {
 }
 
 /**
- * Generation interceptor: marks the chat messages to convert.
- * Depth numbering matches the regex engine: 0 is the newest message,
- * and the message being continued (depth -1) is a prefill, so it is skipped.
+ * Generation interceptor: marks the chat messages to convert, newest first.
+ * N counts only the selected messages: all of them, or only character (non-user)
+ * messages, the set the regex AI Output placement covers. On continue the newest
+ * message is the prefill being continued, so it is skipped, as the regex engine
+ * does with its depth -1.
  * @param {object[]} chat Per-generation copies of the chat messages
  * @param {number} _contextSize Unused
  * @param {function} _abort Unused
@@ -62,18 +65,17 @@ globalThis.brailleSpacesInterceptor = function (chat, _contextSize, _abort, type
 
     markNextWorldInfoScan = settings.worldInfo;
 
-    const maxDepth = settings.wholeChat ? Infinity : settings.depth;
-    const depthOffset = type === 'continue' ? 2 : 1;
-    for (let i = chat.length - 1; i >= 0; i--) {
-        const depth = chat.length - i - depthOffset;
-        if (depth >= maxDepth) {
-            break;
-        }
+    const limit = settings.wholeChat ? Infinity : settings.depth;
+    let counted = 0;
+    for (let i = chat.length - (type === 'continue' ? 2 : 1); i >= 0 && counted < limit; i--) {
         const message = chat[i];
-        if (depth < 0 || typeof message?.mes !== 'string' || message.mes === '') {
+        if (settings.characterOnly && message?.is_user) {
             continue;
         }
-        message.mes = wrap(message.mes);
+        counted++;
+        if (typeof message?.mes === 'string' && message.mes !== '') {
+            message.mes = wrap(message.mes);
+        }
     }
 };
 
@@ -153,7 +155,11 @@ function renderSettings() {
                     <input id="braille_spaces_enabled" type="checkbox">
                     <span>Enabled</span>
                 </label>
-                <label for="braille_spaces_depth">Last N chat messages sent with braille spaces</label>
+                <label class="checkbox_label" for="braille_spaces_character_only">
+                    <input id="braille_spaces_character_only" type="checkbox">
+                    <span>Character messages only (user messages keep normal spaces)</span>
+                </label>
+                <label id="braille_spaces_depth_label" for="braille_spaces_depth"></label>
                 <input id="braille_spaces_depth" class="text_pole" type="number" min="0" step="1">
                 <label class="checkbox_label" for="braille_spaces_whole_chat">
                     <input id="braille_spaces_whole_chat" type="checkbox">
@@ -171,6 +177,11 @@ function renderSettings() {
     $('#extensions_settings2').append(html);
 
     const depthInput = $('#braille_spaces_depth');
+    const updateDepthLabel = () => {
+        $('#braille_spaces_depth_label').text(settings.characterOnly
+            ? 'Last N character messages sent with braille spaces'
+            : 'Last N chat messages sent with braille spaces');
+    };
 
     $('#braille_spaces_enabled')
         .prop('checked', settings.enabled)
@@ -178,6 +189,15 @@ function renderSettings() {
             settings.enabled = !!$(this).prop('checked');
             saveSettingsDebounced();
         });
+
+    $('#braille_spaces_character_only')
+        .prop('checked', settings.characterOnly)
+        .on('input', function () {
+            settings.characterOnly = !!$(this).prop('checked');
+            updateDepthLabel();
+            saveSettingsDebounced();
+        });
+    updateDepthLabel();
 
     depthInput
         .val(settings.depth)
