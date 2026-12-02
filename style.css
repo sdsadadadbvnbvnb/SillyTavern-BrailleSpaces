@@ -90,12 +90,50 @@
     opacity: 0.45;
 }
 
+/* Name or attributes of a tag, after its name. */
+.braille-spaces-label {
+    margin-left: 0.5em;
+    opacity: 0.75;
+}
+
 .braille-spaces-badge {
     padding: 0 6px;
     border-radius: 8px;
     background-color: color-mix(in srgb, var(--SmartThemeBodyColor) 12%, transparent);
     font-size: 0.75em;
     white-space: nowrap;
+}
+
+/* Opens or closes a group of same-named tags with different attributes. */
+.braille-spaces-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+}
+
+.braille-spaces-toggle i {
+    font-size: 0.9em;
+    transition: transform var(--animation-duration);
+}
+
+.braille-spaces-toggle:focus-visible {
+    outline: 2px solid var(--interactable-outline-color);
+    outline-offset: 1px;
+}
+
+@media (hover: hover) {
+    .braille-spaces-toggle:hover {
+        background-color: color-mix(in srgb, var(--SmartThemeBodyColor) 24%, transparent);
+    }
+}
+
+.braille-spaces-collapsed > .braille-spaces-row .braille-spaces-toggle i {
+    transform: rotate(-90deg);
+}
+
+.braille-spaces-collapsed > .braille-spaces-branch {
+    display: none;
 }
 
 .braille-spaces-size {
@@ -128,6 +166,17 @@
 .braille-spaces-row input[type="checkbox"]:checked {
     border-color: var(--SmartThemeQuoteColor);
     background-color: var(--SmartThemeQuoteColor);
+}
+
+/* A group with only some of its tags checked. */
+.braille-spaces-row input[type="checkbox"]:indeterminate {
+    border-color: var(--SmartThemeQuoteColor);
+}
+
+.braille-spaces-row input[type="checkbox"]:indeterminate::before {
+    transform: scale(1);
+    clip-path: inset(38% 8%);
+    box-shadow: inset 1em 1em var(--SmartThemeQuoteColor);
 }
 
 .braille-spaces-row input[type="checkbox"]:disabled {

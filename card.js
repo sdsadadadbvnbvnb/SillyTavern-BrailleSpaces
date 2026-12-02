@@ -23,7 +23,8 @@ const CARD_FIELDS = [
 ];
 
 // An opening or closing tag: <name>, <name attr="x">, </name>. Self-closing tags are skipped.
-const TAG = /<(\/?)([\p{L}\p{N}_][\p{L}\p{N}_.:-]*)(?:\s[^<>]*)?>/gu;
+const TAG = /<(\/?)([\p{L}\p{N}_][\p{L}\p{N}_.:-]*)(\s[^<>]*)?>/gu;
+const ATTRIBUTE = /([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"']+))/g;
 
 // Stands for a macro inside a text; never present in real text.
 const GAP = '\uFDD3';
@@ -49,11 +50,39 @@ const MAX_MISSES = 3;
 /**
  * @typedef {object} TagNode
  * @property {string} name Tag name as written
- * @property {string} path Lower-cased names from the root, joined with "/"
+ * @property {string} lower Tag name in lower case
+ * @property {string} attrs Attributes as written
+ * @property {string} open Opening tag as written
+ * @property {string} key Tells same-named sibling tags apart; '' without attributes
+ * @property {string} label Name or attributes the key comes from, for display
+ * @property {{name: string, key: string}[]} chain Lower-cased names and keys from the root
  * @property {number} start Offset of the first character after the opening tag
  * @property {number} end Offset of the closing tag
  * @property {TagNode[]} children Nested tags
  */
+
+/**
+ * Keys same-named sibling tags by their name attribute (name, else any *name),
+ * so editing other attributes keeps a selection; by all attributes when there
+ * is no name or the same name comes with other attributes.
+ * @param {TagNode[]} siblings Tags under one parent
+ */
+function setKeys(siblings) {
+    const facts = siblings.map((node) => {
+        const pairs = [...node.attrs.matchAll(ATTRIBUTE)].map(([, key, ...values]) => [key.toLowerCase(), values.find(value => value !== undefined)]);
+        return {
+            all: pairs.length ? pairs.map(([key, value]) => `${key}=${value}`).join(' ') : node.attrs.replace(/\s+/g, ' '),
+            named: (pairs.find(([key]) => key === 'name') ?? pairs.find(([key]) => key.endsWith('name')))?.[1],
+        };
+    });
+    siblings.forEach((node, i) => {
+        const { all, named } = facts[i];
+        const clash = named !== undefined && siblings.some((other, j) => other.lower === node.lower && facts[j].named === named && facts[j].all !== all);
+        const byName = named !== undefined && !clash;
+        node.key = byName ? named : all;
+        node.label = byName ? named : node.attrs.replace(/\s+/g, ' ');
+    });
+}
 
 /**
  * Builds the tree of properly paired tags. Tags without a closing pair are
@@ -62,14 +91,14 @@ const MAX_MISSES = 3;
  * @returns {TagNode[]} Top-level tags in text order
  */
 function parseTags(text) {
-    const root = { name: '', path: '', start: 0, children: [] };
+    const root = { children: [] };
     const stack = [root];
     for (const match of text.matchAll(TAG)) {
-        const [whole, slash, name] = match;
+        const [whole, slash, name, attrs = ''] = match;
         if (whole.endsWith('/>')) continue;
         const lower = name.toLowerCase();
         if (!slash) {
-            stack.push({ name, lower, start: match.index + whole.length, children: [] });
+            stack.push({ name, lower, attrs: attrs.trim(), open: whole, start: match.index + whole.length, children: [] });
             continue;
         }
         let open = stack.length - 1;
@@ -78,19 +107,46 @@ function parseTags(text) {
         const frame = stack[open];
         for (const unclosed of stack.splice(open + 1)) frame.children.push(...unclosed.children);
         stack.pop();
-        stack.at(-1).children.push({ name: frame.name, path: '', start: frame.start, end: match.index, children: frame.children });
+        stack.at(-1).children.push({ ...frame, end: match.index });
     }
     for (const unclosed of stack.splice(1)) root.children.push(...unclosed.children);
 
-    const setPaths = (nodes, prefix) => {
+    const finish = (nodes, chain) => {
         nodes.sort((a, b) => a.start - b.start);
+        setKeys(nodes);
         for (const node of nodes) {
-            node.path = prefix + node.name.toLowerCase();
-            setPaths(node.children, node.path + '/');
+            node.chain = [...chain, { name: node.lower, key: node.key }];
+            finish(node.children, node.chain);
         }
     };
-    setPaths(root.children, '');
+    finish(root.children, []);
     return root.children;
+}
+
+// A stored tag path: tag names from the field down, joined with "/". A name may
+// carry [key] (URI-encoded) to pick one of same-named tags; without it, it stands
+// for those tags with any attributes. Paths stored before keys existed have none,
+// so they keep selecting what they did.
+
+/**
+ * @param {string} path Stored tag path
+ * @returns {{name: string, key: string|null}[]} Its segments; key null: any attributes
+ */
+function parsePath(path) {
+    return path.split('/').map((segment) => {
+        const [, name, key] = /^([^[]*)(?:\[(.*)\])?$/.exec(segment);
+        return { name, key: key === undefined ? null : decodeURIComponent(key) };
+    });
+}
+
+/**
+ * @param {{name: string, key: string|null}[]} pattern Segments of a stored path
+ * @param {{name: string, key: string|null}[]} chain Segments of a tag or tree row; key null: a group of variants
+ * @returns {boolean} Whether the stored path selects it
+ */
+function chainMatches(pattern, chain) {
+    return pattern.length === chain.length
+        && pattern.every((segment, i) => segment.name === chain[i].name && (segment.key === null || segment.key === chain[i].key));
 }
 
 /**
@@ -99,11 +155,11 @@ function parseTags(text) {
  * @returns {string[]} Contents of the selected tags; a selected tag covers its nested tags
  */
 function selectedTagTexts(text, paths) {
-    const selected = new Set(paths);
+    const patterns = paths.map(parsePath);
     const out = [];
     const walk = (nodes) => {
         for (const node of nodes) {
-            if (selected.has(node.path)) out.push(text.slice(node.start, node.end));
+            if (patterns.some(pattern => chainMatches(pattern, node.chain))) out.push(text.slice(node.start, node.end));
             else walk(node.children);
         }
     };
@@ -348,25 +404,60 @@ export function findSegments(text, segments) {
 }
 
 /**
- * @param {string} text Field text
- * @returns {{path: string, name: string, texts: string[]}[]} Distinct tag paths, each after its
- *   parent, with the contents of every tag on that path
+ * @typedef {object} TagRow
+ * @property {string} path Path stored when the row is checked
+ * @property {{name: string, key: string|null}[]} chain Its segments; key null for a group row
+ * @property {string} name Tag name as written
+ * @property {string} label Name or attributes of the tag
+ * @property {string} open Opening tag as written
+ * @property {boolean} group Holds the variants of a tag: same-named tags that differ in attributes
+ * @property {boolean} variant One of the variants of a group
+ * @property {string[]} texts Contents of every tag the row stands for
+ * @property {TagRow[]} children Rows shown under it; for a group, its variants
  */
-function listTagPaths(text) {
-    const rows = new Map();
-    const walk = (nodes) => {
-        for (const node of nodes) {
-            let row = rows.get(node.path);
-            if (!row) {
-                row = { path: node.path, name: node.name, texts: [] };
-                rows.set(node.path, row);
-            }
-            row.texts.push(text.slice(node.start, node.end));
-            walk(node.children);
-        }
+
+/**
+ * Rows of the tag tree. Same-named tags with the same key are one row and pool
+ * their nested tags; same-named tags with different keys go under a group row.
+ * @param {string} text Field text
+ * @param {TagNode[]} nodes Sibling tags
+ * @param {{path: string, chain: object[]}} [above] Place of the row they are in
+ * @returns {TagRow[]}
+ */
+function tagRows(text, nodes, above = { path: '', chain: [] }) {
+    const byName = new Map();
+    for (const node of nodes) {
+        const variants = byName.get(node.lower) ?? new Map();
+        byName.set(node.lower, variants);
+        let entry = variants.get(node.key);
+        if (!entry) variants.set(node.key, entry = { node, texts: [], children: [] });
+        entry.texts.push(text.slice(node.start, node.end));
+        entry.children.push(...node.children);
+    }
+    const placeOf = (lower, pathKey, chainKey) => ({
+        path: (above.path ? above.path + '/' : '') + (pathKey === null ? lower : `${lower}[${encodeURIComponent(pathKey)}]`),
+        chain: [...above.chain, { name: lower, key: chainKey }],
+    });
+    const rowOf = ({ node, texts, children }, variant) => {
+        // A lone tag without attributes keeps a plain path, as paths were before keys.
+        const place = placeOf(node.lower, node.key === '' && !variant ? null : node.key, node.key);
+        return { ...place, name: node.name, label: node.label, open: node.open, group: false, variant, texts, children: tagRows(text, children, place) };
     };
-    walk(parseTags(text));
-    return [...rows.values()];
+    return [...byName.values()].map((variants) => {
+        const entries = [...variants.values()];
+        if (entries.length === 1) return rowOf(entries[0], false);
+        const { node } = entries[0];
+        return {
+            ...placeOf(node.lower, null, null),
+            name: node.name,
+            label: '',
+            open: '',
+            group: true,
+            variant: false,
+            texts: entries.flatMap(entry => entry.texts),
+            children: entries.map(entry => rowOf(entry, true)),
+        };
+    });
 }
 
 /**
@@ -397,7 +488,7 @@ export function renderCardPanel(settings, save) {
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
-            <small class="braille-spaces-hint">Checked fields and tags go to the model with braille spaces. A checked tag includes the tags inside it. Saved per character; the card itself is not changed.</small>
+            <small class="braille-spaces-hint">Checked fields and tags go to the model with braille spaces. A checked tag includes the tags inside it. Same-named tags with different attributes are grouped: open the group to pick one. Saved per character; the card itself is not changed.</small>
             <div id="braille_spaces_card_list" class="braille-spaces-tree"></div>
         </div>
     </div>`);
@@ -406,14 +497,19 @@ export function renderCardPanel(settings, save) {
     const list = block.find('#braille_spaces_card_list').get(0);
     const count = block.find('#braille_spaces_card_count');
     let avatar;
+    // Groups opened or closed by hand, by field and path; reset for another character.
+    const opened = new Map();
+    let openedFor;
 
     /**
      * @param {HTMLElement} parent Element the node goes into
-     * @param {{field: string, path: string, name: string, tag?: boolean, repeat?: number, text: string, checked: boolean, covered: boolean}} row
-     *   text: what the row covers, for its token count; covered: inside a checked field or tag, so already converted with it
+     * @param {{field: string, path: string, name: string, tag?: boolean, label?: string, hint?: string, repeat?: number,
+     *   text: string, checked: boolean, covered: boolean, group?: boolean}} row
+     *   label: name or attributes shown after the tag; text: what the row covers, for its token count;
+     *   covered: inside a checked field or tag, so already converted with it
      * @returns {HTMLElement} The node
      */
-    const addNode = (parent, { field, path, name, tag = false, repeat = 1, text, checked, covered }) => {
+    const addNode = (parent, { field, path, name, tag = false, label = '', hint = '', repeat = 1, text, checked, covered, group = false }) => {
         const node = document.createElement('div');
         node.className = 'braille-spaces-node';
         const row = document.createElement('label');
@@ -432,15 +528,23 @@ export function renderCardPanel(settings, save) {
 
         const title = document.createElement('span');
         title.className = 'braille-spaces-name';
+        title.title = hint;
         if (tag) {
-            title.classList.add('braille-spaces-tag');
             const bracket = (text) => Object.assign(document.createElement('span'), { className: 'braille-spaces-bracket', textContent: text });
-            title.append(bracket('<'), name, bracket('>'));
+            const tagName = Object.assign(document.createElement('span'), { className: 'braille-spaces-tag' });
+            tagName.append(bracket('<'), name, bracket('>'));
+            title.append(tagName);
+            if (label) title.append(Object.assign(document.createElement('span'), { className: 'braille-spaces-label', textContent: label }));
         } else {
             title.textContent = name;
         }
         row.append(input, title);
-        if (repeat > 1) {
+        if (group) {
+            const toggle = Object.assign(document.createElement('span'), { className: 'braille-spaces-badge braille-spaces-toggle', tabIndex: 0, title: 'Show or hide the variants' });
+            toggle.setAttribute('role', 'button');
+            toggle.append(`\u00D7${repeat}`, Object.assign(document.createElement('i'), { className: 'fa-solid fa-chevron-down' }));
+            row.append(toggle);
+        } else if (repeat > 1) {
             row.append(Object.assign(document.createElement('span'), { className: 'braille-spaces-badge', textContent: `\u00D7${repeat}`, title: `${repeat} tags with this path` }));
         }
         // The text is counted as written, like the matching uses it: substituting
@@ -476,6 +580,10 @@ export function renderCardPanel(settings, save) {
         block.toggle(!!avatar);
         list.replaceChildren();
         if (!avatar) return;
+        if (avatar !== openedFor) {
+            opened.clear();
+            openedFor = avatar;
+        }
 
         const selection = settings.card[avatar] ?? {};
         let total = 0;
@@ -488,25 +596,68 @@ export function renderCardPanel(settings, save) {
             const root = addNode(list, { field: field.key, path: WHOLE_FIELD, name: field.label, text, checked: whole, covered: false });
             root.classList.add('braille-spaces-field');
 
-            // By tag path ('' for the field): its node, and whether it is converted.
-            const nodes = new Map([['', root]]);
-            const included = new Map([['', whole]]);
-            for (const row of listTagPaths(text)) {
-                const parent = row.path.slice(0, Math.max(0, row.path.lastIndexOf('/')));
-                const covered = included.get(parent);
-                const checked = paths.includes(row.path);
-                total += checked && !covered ? 1 : 0;
-                nodes.set(row.path, addNode(branchOf(nodes.get(parent)), {
-                    field: field.key, path: row.path, name: row.name, tag: true, repeat: row.texts.length, text: row.texts.join('\n'), checked, covered,
-                }));
-                included.set(row.path, covered || checked);
-            }
+            const rows = tagRows(text, parseTags(text));
+            // Stored paths that are no row here (stored before keys existed, or for tags
+            // whose attributes changed) still select what they match when sending; the
+            // topmost rows they match show them.
+            const rowPaths = new Set();
+            const collect = (level) => level.forEach((row) => {
+                rowPaths.add(row.path);
+                collect(row.children);
+            });
+            collect(rows);
+            const loose = paths.filter(path => path !== WHOLE_FIELD && !rowPaths.has(path)).map(parsePath);
+            const isOwn = (row, parent) => paths.includes(row.path)
+                || loose.some(pattern => chainMatches(pattern, row.chain) && !(parent && chainMatches(pattern, parent.chain)));
+
+            /** @returns {boolean} Whether the row or a row inside it is checked */
+            const render = (into, row, parent, covered) => {
+                const own = isOwn(row, parent);
+                total += own && !covered ? 1 : 0;
+                const node = addNode(into, {
+                    field: field.key,
+                    path: row.path,
+                    name: row.variant ? row.label || '(no attributes)' : row.name,
+                    tag: !row.variant,
+                    label: row.variant ? '' : row.label,
+                    hint: row.group ? `${row.texts.length} <${row.name}> tags with different attributes` : row.open,
+                    repeat: row.texts.length,
+                    text: row.texts.join('\n'),
+                    checked: own,
+                    covered,
+                    group: row.group,
+                });
+                let inside = false;
+                for (const child of row.children) inside = render(branchOf(node), child, row, covered || own) || inside;
+                if (row.group) {
+                    node.dataset.group = `${field.key}/${row.path}`;
+                    node.classList.toggle('braille-spaces-collapsed', !(opened.get(node.dataset.group) ?? inside));
+                    node.querySelector(':scope > .braille-spaces-row input').indeterminate = !own && !covered && inside;
+                }
+                return own || inside;
+            };
+            for (const row of rows) render(branchOf(root), row, null, whole);
         }
         if (!list.childElementCount) {
             list.append(Object.assign(document.createElement('small'), { className: 'braille-spaces-hint', textContent: 'The card has no text yet.' }));
         }
         count.text(total || '');
     };
+
+    const toggleGroup = (toggle) => {
+        const node = toggle.closest('.braille-spaces-node');
+        opened.set(node.dataset.group, !node.classList.toggle('braille-spaces-collapsed'));
+    };
+    block.on('click', '.braille-spaces-toggle', function (event) {
+        // Keeps the row label from toggling its checkbox.
+        event.preventDefault();
+        toggleGroup(this);
+    });
+    block.on('keydown', '.braille-spaces-toggle', function (event) {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        toggleGroup(this);
+    });
 
     block.on('change', 'input[type="checkbox"]', function () {
         if (!avatar) return;
