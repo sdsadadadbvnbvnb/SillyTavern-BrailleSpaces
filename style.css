@@ -3,23 +3,138 @@
     margin: 5px 0;
 }
 
-.braille-spaces-card-list {
-    max-height: 40vh;
-    margin-top: 5px;
+.braille-spaces-count:not(:empty) {
+    margin-left: 6px;
+    padding: 0 7px;
+    border-radius: 10px;
+    background-color: var(--SmartThemeQuoteColor);
+    color: var(--SmartThemeBlurTintColor);
+    font-size: 0.75em;
+    font-weight: bold;
+    vertical-align: middle;
+}
+
+.braille-spaces-hint {
+    display: block;
+    margin-bottom: 6px;
+    opacity: 0.7;
+}
+
+.braille-spaces-tree {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 45vh;
     overflow-y: auto;
 }
 
-.braille-spaces-card-row {
-    margin: 2px 0;
-    overflow-wrap: anywhere;
+.braille-spaces-branch {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    /* The guide line runs under the middle of the parent's checkbox. */
+    margin: 1px 0 0 14px;
+    padding-left: 7px;
+    border-left: 1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 18%, transparent);
 }
 
-.braille-spaces-card-row small {
-    opacity: 0.6;
-    white-space: nowrap;
+.braille-spaces-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 7px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background-color var(--animation-duration);
+}
+
+@media (hover: hover) {
+    .braille-spaces-row:hover {
+        background-color: color-mix(in srgb, var(--SmartThemeBodyColor) 8%, transparent);
+    }
+}
+
+.braille-spaces-on,
+.braille-spaces-on:hover {
+    background-color: color-mix(in srgb, var(--SmartThemeQuoteColor) 16%, transparent);
+}
+
+@media (pointer: coarse) {
+    .braille-spaces-row {
+        padding-block: 6px;
+    }
 }
 
 /* Inside a checked field or tag: already converted with it. */
 .braille-spaces-covered {
-    opacity: 0.5;
+    cursor: default;
+    opacity: 0.6;
+}
+
+.braille-spaces-name {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.braille-spaces-field > .braille-spaces-row .braille-spaces-name {
+    font-weight: 600;
+}
+
+.braille-spaces-tag {
+    font-family: var(--monoFontFamily);
+    font-size: 0.9em;
+}
+
+.braille-spaces-bracket {
+    opacity: 0.45;
+}
+
+.braille-spaces-badge {
+    padding: 0 6px;
+    border-radius: 8px;
+    background-color: color-mix(in srgb, var(--SmartThemeBodyColor) 12%, transparent);
+    font-size: 0.75em;
+    white-space: nowrap;
+}
+
+.braille-spaces-size {
+    min-width: 3.5em;
+    text-align: right;
+    font-size: 0.8em;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    opacity: 0.55;
+}
+
+/* Own checkbox look: the global one is a filled box that dominates a long list. */
+.braille-spaces-row input[type="checkbox"] {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    border: 1.5px solid color-mix(in srgb, var(--SmartThemeBodyColor) 55%, transparent);
+    border-radius: 4px;
+    outline: none;
+    background-color: transparent;
+    box-shadow: none;
+    filter: none;
+    transform: none;
+}
+
+.braille-spaces-row input[type="checkbox"]::before {
+    box-shadow: inset 1em 1em var(--SmartThemeBlurTintColor);
+}
+
+.braille-spaces-row input[type="checkbox"]:checked {
+    border-color: var(--SmartThemeQuoteColor);
+    background-color: var(--SmartThemeQuoteColor);
+}
+
+.braille-spaces-row input[type="checkbox"]:disabled {
+    cursor: default;
+}
+
+.braille-spaces-row input[type="checkbox"]:focus-visible {
+    outline: 2px solid var(--interactable-outline-color);
+    outline-offset: 1px;
 }
