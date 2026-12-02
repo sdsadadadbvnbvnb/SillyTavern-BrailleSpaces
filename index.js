@@ -1,5 +1,6 @@
-// Sends chat messages and World Info entries with braille blank (U+2800) instead
-// of spaces, without touching the stored chat, lorebooks, or World Info key scanning.
+// Sends chat messages, World Info entries and character card texts with braille
+// blank (U+2800) instead of spaces, without touching the stored chat, lorebooks,
+// cards, or World Info key scanning.
 //
 // SillyTavern scans World Info keys on the prompt-regexed chat, so a prompt-only
 // regex that swaps spaces breaks multi-word keys. This extension instead wraps
@@ -8,7 +9,10 @@
 // - activated World Info entries after the last scan loop, right before the
 //   World Info prompt is assembled.
 // The spaces inside the markers are swapped only once the final Chat Completion
-// prompt is ready.
+// prompt is ready. Card texts cannot be marked beforehand, so they are located
+// in that final prompt by their text (see card.js).
+
+import { collectCardSegments, findSegments, renameCardSelection, renderCardPanel } from './card.js';
 
 const MODULE_NAME = 'brailleSpaces';
 const BRAILLE_BLANK = '\u2800';
@@ -19,7 +23,8 @@ const SPAN_START = '\uFDD0';
 const SPAN_END = '\uFDD1';
 const SLOT_SEPARATOR = '\uFDD2';
 const MARKED_SPAN = /\uFDD0([^\uFDD0\uFDD1]*)\uFDD1/g;
-const ANY_MARKER = /[\uFDD0\uFDD1]/g;
+const ANY_MARKER = /[\uFDD0\uFDD1]/;
+const ALL_MARKERS = /[\uFDD0\uFDD1]/g;
 
 const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
@@ -27,12 +32,15 @@ const DEFAULT_SETTINGS = Object.freeze({
     wholeChat: false,
     worldInfo: false,
     characterOnly: false,
+    persona: false,
 });
 
 const { eventSource, eventTypes, extensionSettings, saveSettingsDebounced } = SillyTavern.getContext();
 
 extensionSettings[MODULE_NAME] = { ...DEFAULT_SETTINGS, ...extensionSettings[MODULE_NAME] };
 const settings = extensionSettings[MODULE_NAME];
+// Per character: avatar file name -> card field -> selected tag paths ('*' = whole field).
+settings.card ??= {};
 
 // Set by the interceptor of a real Chat Completion generation and consumed by its
 // World Info scan, so World Info lookups made outside a generation never get markers.
@@ -119,23 +127,45 @@ function collectTextSlots(chat) {
 }
 
 /**
- * Replaces spaces inside marked spans and strips all markers. Slots are joined
- * so a span split across messages (e.g. by NoAss separators) is still matched;
- * unpaired markers are dropped without converting anything.
- * @param {{chat: object[]}} data CHAT_COMPLETION_PROMPT_READY payload
+ * Replaces spaces inside marked spans and inside the selected card texts, then
+ * strips all markers. Slots are joined so a span split across messages (e.g. by
+ * NoAss separators) is still matched; unpaired markers are dropped without
+ * converting anything.
+ * @param {{chat: object[], dryRun: boolean}} data CHAT_COMPLETION_PROMPT_READY payload
  */
-function onPromptReady({ chat }) {
+function onPromptReady({ chat, dryRun }) {
     const slots = collectTextSlots(chat);
     const texts = slots.map(slot => slot.owner[slot.key]);
-    if (!texts.some(text => text.includes(SPAN_START) || text.includes(SPAN_END))) {
+    const hasMarkers = texts.some(text => ANY_MARKER.test(text));
+    // Dry runs are never sent and chat messages are not marked in them either.
+    const segments = settings.enabled && !dryRun ? collectCardSegments(settings) : [];
+    if (!hasMarkers && !segments.length) {
         return;
     }
 
-    const converted = texts
-        .join(SLOT_SEPARATOR)
-        .replace(MARKED_SPAN, (_, inner) => inner.replaceAll(' ', BRAILLE_BLANK))
-        .replace(ANY_MARKER, '')
-        .split(SLOT_SEPARATOR);
+    const joined = texts.join(SLOT_SEPARATOR);
+    // Card texts never span messages, so they are looked up message by message.
+    const ranges = [];
+    let offset = 0;
+    for (const text of segments.length ? texts : []) {
+        for (const [start, end] of findSegments(text, segments)) ranges.push([offset + start, offset + end]);
+        offset += text.length + SLOT_SEPARATOR.length;
+    }
+    for (const match of joined.matchAll(MARKED_SPAN)) {
+        ranges.push([match.index + 1, match.index + 1 + match[1].length]);
+    }
+    ranges.sort((a, b) => a[0] - b[0]);
+
+    // Ranges can overlap (a card text quoted in a marked message), so each stretch is converted once.
+    let converted = '';
+    let position = 0;
+    for (const [start, end] of ranges) {
+        if (end <= position) continue;
+        const from = Math.max(start, position);
+        converted += joined.slice(position, from) + joined.slice(from, end).replaceAll(' ', BRAILLE_BLANK);
+        position = end;
+    }
+    converted = (converted + joined.slice(position)).replace(ALL_MARKERS, '').split(SLOT_SEPARATOR);
 
     slots.forEach((slot, i) => {
         slot.owner[slot.key] = converted[i];
@@ -169,7 +199,11 @@ function renderSettings() {
                     <input id="braille_spaces_world_info" type="checkbox">
                     <span>World Info entries</span>
                 </label>
-                <small>Only the outgoing Chat Completion prompt is changed, after World Info scanning. Stored chat and lorebooks stay untouched. N = 0 leaves chat messages unchanged.</small>
+                <label class="checkbox_label" for="braille_spaces_persona">
+                    <input id="braille_spaces_persona" type="checkbox">
+                    <span>Persona description</span>
+                </label>
+                <small>Only the outgoing Chat Completion prompt is changed, after World Info scanning. Stored chat, lorebooks and cards stay untouched. N = 0 leaves chat messages unchanged. Character card fields and XML tags are chosen per character, in the Braille Spaces block of the character editor.</small>
             </div>
         </div>
     </div>`;
@@ -221,6 +255,13 @@ function renderSettings() {
             settings.worldInfo = !!$(this).prop('checked');
             saveSettingsDebounced();
         });
+
+    $('#braille_spaces_persona')
+        .prop('checked', settings.persona)
+        .on('input', function () {
+            settings.persona = !!$(this).prop('checked');
+            saveSettingsDebounced();
+        });
 }
 
 eventSource.on(eventTypes.WORLDINFO_SCAN_DONE, onWorldInfoScanDone);
@@ -228,6 +269,20 @@ eventSource.on(eventTypes.GENERATION_STOPPED, () => { markNextWorldInfoScan = fa
 // Registered last so it runs after NoAss rebuilds the prompt from the marked texts.
 eventSource.makeLast(eventTypes.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
 
+eventSource.on(eventTypes.CHARACTER_RENAMED, (oldAvatar, newAvatar) => {
+    renameCardSelection(settings, oldAvatar, newAvatar);
+    saveSettingsDebounced();
+});
+eventSource.on(eventTypes.CHARACTER_DELETED, ({ character }) => {
+    if (settings.card[character?.avatar]) {
+        delete settings.card[character.avatar];
+        saveSettingsDebounced();
+    }
+});
+
 jQuery(() => {
     renderSettings();
+    const refreshCardPanel = renderCardPanel(settings, saveSettingsDebounced);
+    eventSource.on(eventTypes.CHARACTER_EDITOR_OPENED, refreshCardPanel);
+    eventSource.on(eventTypes.CHAT_CHANGED, refreshCardPanel);
 });

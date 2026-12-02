@@ -1,0 +1,25 @@
+.braille-spaces-card {
+    flex: none;
+    margin: 5px 0;
+}
+
+.braille-spaces-card-list {
+    max-height: 40vh;
+    margin-top: 5px;
+    overflow-y: auto;
+}
+
+.braille-spaces-card-row {
+    margin: 2px 0;
+    overflow-wrap: anywhere;
+}
+
+.braille-spaces-card-row small {
+    opacity: 0.6;
+    white-space: nowrap;
+}
+
+/* Inside a checked field or tag: already converted with it. */
+.braille-spaces-covered {
+    opacity: 0.5;
+}
