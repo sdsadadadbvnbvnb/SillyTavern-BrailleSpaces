@@ -349,8 +349,8 @@ export function findSegments(text, segments) {
 
 /**
  * @param {string} text Field text
- * @returns {{path: string, name: string, count: number, chars: number}[]} Distinct tag paths, each
- *   after its parent; repeated tags with the same path are one row
+ * @returns {{path: string, name: string, texts: string[]}[]} Distinct tag paths, each after its
+ *   parent, with the contents of every tag on that path
  */
 function listTagPaths(text) {
     const rows = new Map();
@@ -358,11 +358,10 @@ function listTagPaths(text) {
         for (const node of nodes) {
             let row = rows.get(node.path);
             if (!row) {
-                row = { path: node.path, name: node.name, count: 0, chars: 0 };
+                row = { path: node.path, name: node.name, texts: [] };
                 rows.set(node.path, row);
             }
-            row.count++;
-            row.chars += node.end - node.start;
+            row.texts.push(text.slice(node.start, node.end));
             walk(node.children);
         }
     };
@@ -410,11 +409,11 @@ export function renderCardPanel(settings, save) {
 
     /**
      * @param {HTMLElement} parent Element the node goes into
-     * @param {{field: string, path: string, name: string, tag?: boolean, repeat?: number, chars: number, checked: boolean, covered: boolean}} row
-     *   covered: inside a checked field or tag, so already converted with it
+     * @param {{field: string, path: string, name: string, tag?: boolean, repeat?: number, text: string, checked: boolean, covered: boolean}} row
+     *   text: what the row covers, for its token count; covered: inside a checked field or tag, so already converted with it
      * @returns {HTMLElement} The node
      */
-    const addNode = (parent, { field, path, name, tag = false, repeat = 1, chars, checked, covered }) => {
+    const addNode = (parent, { field, path, name, tag = false, repeat = 1, text, checked, covered }) => {
         const node = document.createElement('div');
         node.className = 'braille-spaces-node';
         const row = document.createElement('label');
@@ -444,7 +443,17 @@ export function renderCardPanel(settings, save) {
         if (repeat > 1) {
             row.append(Object.assign(document.createElement('span'), { className: 'braille-spaces-badge', textContent: `\u00D7${repeat}`, title: `${repeat} tags with this path` }));
         }
-        row.append(Object.assign(document.createElement('span'), { className: 'braille-spaces-size', textContent: SIZE_FORMAT.format(chars), title: `${chars} characters` }));
+        // The text is counted as written, like the matching uses it: substituting
+        // macros here would run them again ({{setvar}}, {{random}}).
+        const size = Object.assign(document.createElement('span'), { className: 'braille-spaces-size', textContent: '\u2026' });
+        row.append(size);
+        SillyTavern.getContext().getTokenCountAsync(text).then((tokens) => {
+            size.textContent = SIZE_FORMAT.format(tokens);
+            size.title = `${tokens} tokens`;
+        }, () => {
+            size.textContent = '?';
+            size.title = 'Could not count tokens';
+        });
 
         node.append(row);
         parent.append(node);
@@ -476,7 +485,7 @@ export function renderCardPanel(settings, save) {
             const paths = selection[field.key] ?? [];
             const whole = paths.includes(WHOLE_FIELD);
             total += whole ? 1 : 0;
-            const root = addNode(list, { field: field.key, path: WHOLE_FIELD, name: field.label, chars: text.length, checked: whole, covered: false });
+            const root = addNode(list, { field: field.key, path: WHOLE_FIELD, name: field.label, text, checked: whole, covered: false });
             root.classList.add('braille-spaces-field');
 
             // By tag path ('' for the field): its node, and whether it is converted.
@@ -488,7 +497,7 @@ export function renderCardPanel(settings, save) {
                 const checked = paths.includes(row.path);
                 total += checked && !covered ? 1 : 0;
                 nodes.set(row.path, addNode(branchOf(nodes.get(parent)), {
-                    field: field.key, path: row.path, name: row.name, tag: true, repeat: row.count, chars: row.chars, checked, covered,
+                    field: field.key, path: row.path, name: row.name, tag: true, repeat: row.texts.length, text: row.texts.join('\n'), checked, covered,
                 }));
                 included.set(row.path, covered || checked);
             }
