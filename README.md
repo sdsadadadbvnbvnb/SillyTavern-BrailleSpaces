@@ -14,7 +14,3 @@ Only the Chat Completion API is supported. Card texts are not converted in group
 ## Install
 
 Open Extensions in SillyTavern, choose Install extension and paste the URL of this repository.
-
-## License
-
-MIT
